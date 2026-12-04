@@ -1,0 +1,24 @@
+{
+  "data": {
+    "rescheduleClass": {
+      "id": "eyJob21lX3BlbG90b25faWQiOiAiZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTAiLCAicmlkZV9pZCI6ICIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsICJzY2hlZHVsZWRfc3RhcnRfdGltZSI6IDE3OTY0ODY0MDAsICJzdHVkaW9fcGVsb3Rvbl9pZCI6IG51bGwsICJ0eXBlIjogImV2ZW50In0=",
+      "isScheduled": true,
+      "pelotonId": "fedcba9876543210fedcba9876543210",
+      "scheduleSource": "USER",
+      "scheduledStartTime": "2026-12-05T16:00:00.000Z",
+      "scheduledEndTime": "2026-12-05T16:20:00.000Z",
+      "pelotonClass": {
+        "id": "eyJob21lX3BlbG90b25faWQiOiBudWxsLCAicmlkZV9pZCI6ICIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsICJzdHVkaW9fcGVsb3Rvbl9pZCI6IG51bGwsICJ0eXBlIjogIm9uX2RlbWFuZCJ9",
+        "classId": "0123456789abcdef0123456789abcdef",
+        "title": "20 min Example Ride",
+        "fitnessDiscipline": {
+          "slug": "CYCLING",
+          "displayName": "Cycling"
+        },
+        "instructor": {
+          "name": "Example Instructor"
+        }
+      }
+    }
+  }
+}

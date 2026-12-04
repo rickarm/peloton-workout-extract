@@ -1,0 +1,8 @@
+{
+  "data": {
+    "removeClassFromSchedule": {
+      "code": "CLASS_NOT_FOUND",
+      "message": "Cannot remove scheduled class for a class that does not exist"
+    }
+  }
+}

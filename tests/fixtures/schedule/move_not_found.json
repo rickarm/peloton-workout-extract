@@ -1,0 +1,8 @@
+{
+  "data": {
+    "rescheduleClass": {
+      "code": "CLASS_NOT_FOUND",
+      "message": "Cannot reschedule scheduled class for a class that does not exist"
+    }
+  }
+}

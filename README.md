@@ -187,6 +187,62 @@ workout to a class by score. Three things are worth knowing:
 - A workout with no class (freestyle, Apple Health) returns
   `{"workout_id": ..., "class_id": null}` rather than being dropped.
 
+## Scheduling classes (`peloton_schedule.py`)
+
+Add, list, move and remove classes on the Peloton schedule through the same
+gateway the members site uses. Needs the same credentials and cached session as
+the other tools (see Credentials). Times are a wall clock in `--timezone`
+(default `America/Los_Angeles`) unless you give a full ISO-8601 timestamp with
+an offset. The time needs hours and minutes (a date alone is refused) and seconds must be `:00` or absent. The tool refuses past times and anything more than 14 days ahead.
+
+```bash
+# Check an add without changing anything
+./peloton-schedule.sh add --class f3105dfcd6a0445eab35d50c5b207c80 --at "2026-12-10 07:00" --dry-run
+
+# Schedule it (class id or class URL)
+./peloton-schedule.sh add --class f3105dfcd6a0445eab35d50c5b207c80 --at "2026-12-10 07:00"
+
+# What is scheduled in the next 14 days (--days N to change, --format jsonl for one item per line)
+./peloton-schedule.sh list
+
+# Move it; the result carries a new scheduled_id and the old one in previous_scheduled_id
+./peloton-schedule.sh move --scheduled-id <scheduled_id from list> --at "2026-12-10 18:00"
+
+# Take it off the schedule
+./peloton-schedule.sh remove --scheduled-id <scheduled_id from list>
+```
+
+Every result is one JSON object:
+
+```json
+{
+  "ok": true,
+  "action": "add",
+  "dry_run": false,
+  "item": {
+    "scheduled_id": "<opaque id, long base64 string>",
+    "class_id": "f3105dfcd6a0445eab35d50c5b207c80",
+    "title": "20 min Example Ride",
+    "instructor": "Example Instructor",
+    "discipline": "Cycling",
+    "duration_min": 20,
+    "start_local": "2026-12-10 07:00 (PST)",
+    "start_iso": "2026-12-10T07:00:00-08:00",
+    "start_utc": "2026-12-10T15:00:00.000Z",
+    "is_scheduled": true
+  },
+  "error": null
+}
+```
+
+Exit codes: 0 done and confirmed on the schedule (or dry run passed), 2
+credentials or login (set `PELOTON_EMAIL` and `PELOTON_PASSWORD` in the caller's
+environment, or retry with `--refresh-session` for an expired session), 3 Peloton
+refused or API error (run `list` before retrying a write), 4 the class is already scheduled at that time (`add`; the existing
+item is returned), 5 Peloton accepted the change but the schedule does not show
+it yet (run `list` before retrying), 64 bad input (bad flags included). On an error, `ok` is false
+and `error` holds `code` and `message`.
+
 ## Output
 
 ```json
@@ -241,6 +297,8 @@ workout to a class by score. Three things are worth knowing:
 | `csv_dir.py` | Where the CSV goes (`PELOTON_CSV_DIR`), shared rules with sync-peloton-airtable |
 | `peloton_workout_ids.py` | CLI entrypoint — workout IDs from the Peloton API |
 | `peloton_class_resolve.py` | CLI entrypoint — class metadata and planned power zones |
+| `peloton_schedule.py` | CLI entrypoint: schedule add, list, move, remove |
+| `peloton_graphql.py` | GraphQL gateway client for scheduling |
 | `peloton_api.py` | Peloton REST client (token extraction, paging, merge-key formatting) |
 | `pel_selectors.py` | Playwright selector inventory (update here when Peloton changes UI) |
 | `auth.py` | Credentials from the environment (optional `op read` fallback) + session persistence |
