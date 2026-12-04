@@ -71,11 +71,20 @@ def _parse(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
+def time_views(start: datetime, tz_name: str) -> dict:
+    """The three string forms of a start time: local, local ISO, and UTC."""
+    local = start.astimezone(ZoneInfo(tz_name))
+    return {
+        "start_local": f"{local:%Y-%m-%d %H:%M} ({local.tzname()})",
+        "start_iso": local.isoformat(),
+        "start_utc": _fmt(start),
+    }
+
+
 def normalize_item(raw: dict, tz_name: str) -> dict:
     cls = raw.get("pelotonClass") or {}
     start = _parse(raw["scheduledStartTime"])
     end = _parse(raw["scheduledEndTime"])
-    local = start.astimezone(ZoneInfo(tz_name))
     return {
         "scheduled_id": raw.get("id"),
         "class_id": cls.get("classId"),
@@ -83,9 +92,7 @@ def normalize_item(raw: dict, tz_name: str) -> dict:
         "instructor": (cls.get("instructor") or {}).get("name"),
         "discipline": (cls.get("fitnessDiscipline") or {}).get("displayName"),
         "duration_min": int((end - start).total_seconds() // 60),
-        "start_local": f"{local:%Y-%m-%d %H:%M} ({local.tzname()})",
-        "start_iso": local.isoformat(),
-        "start_utc": _fmt(start),
+        **time_views(start, tz_name),
         "is_scheduled": bool(raw.get("isScheduled")),
     }
 
