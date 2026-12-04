@@ -193,7 +193,7 @@ Add, list, move and remove classes on the Peloton schedule through the same
 gateway the members site uses. Needs the same credentials and cached session as
 the other tools (see Credentials). Times are a wall clock in `--timezone`
 (default `America/Los_Angeles`) unless you give a full ISO-8601 timestamp with
-an offset. The tool refuses past times and anything more than 14 days ahead.
+an offset. The time needs hours and minutes (a date alone is refused) and seconds must be `:00` or absent. The tool refuses past times and anything more than 14 days ahead.
 
 ```bash
 # Check an add without changing anything
@@ -206,10 +206,10 @@ an offset. The tool refuses past times and anything more than 14 days ahead.
 ./peloton-schedule.sh list
 
 # Move it; the result carries a new scheduled_id and the old one in previous_scheduled_id
-./peloton-schedule.sh move --scheduled-id 0123456789abcdef0123456789abcdef --at "2026-12-10 18:00"
+./peloton-schedule.sh move --scheduled-id <scheduled_id from list> --at "2026-12-10 18:00"
 
 # Take it off the schedule
-./peloton-schedule.sh remove --scheduled-id 0123456789abcdef0123456789abcdef
+./peloton-schedule.sh remove --scheduled-id <scheduled_id from list>
 ```
 
 Every result is one JSON object:
@@ -220,7 +220,7 @@ Every result is one JSON object:
   "action": "add",
   "dry_run": false,
   "item": {
-    "scheduled_id": "0123456789abcdef0123456789abcdef",
+    "scheduled_id": "<opaque id, long base64 string>",
     "class_id": "f3105dfcd6a0445eab35d50c5b207c80",
     "title": "20 min Example Ride",
     "instructor": "Example Instructor",
@@ -236,10 +236,11 @@ Every result is one JSON object:
 ```
 
 Exit codes: 0 done and confirmed on the schedule (or dry run passed), 2
-credentials or login (retry with `--refresh-session`), 3 Peloton refused or
-API error, 4 the class is already scheduled at that time (`add`; the existing
+credentials or login (set `PELOTON_EMAIL` and `PELOTON_PASSWORD` in the caller's
+environment, or retry with `--refresh-session` for an expired session), 3 Peloton
+refused or API error (run `list` before retrying a write), 4 the class is already scheduled at that time (`add`; the existing
 item is returned), 5 Peloton accepted the change but the schedule does not show
-it yet (run `list` before retrying), 64 bad input. On an error, `ok` is false
+it yet (run `list` before retrying), 64 bad input (bad flags included). On an error, `ok` is false
 and `error` holds `code` and `message`.
 
 ## Output

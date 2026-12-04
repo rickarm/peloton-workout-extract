@@ -132,23 +132,23 @@ cases on a real account; schedule restored afterwards). Fixtures in
 
 ### Using `peloton-schedule.sh` (what an agent must know)
 
-Output is always one JSON object on stdout: `{"ok", "action", "dry_run", "item" | "items", "error": {"code","message"} | null}`. `list --format jsonl` prints one item per line instead. Progress text goes to stderr. Item keys: `scheduled_id`, `class_id`, `title`, `instructor`, `discipline`, `duration_min`, `start_local`, `start_iso`, `start_utc`, `is_scheduled`.
+Output is always one JSON object on stdout, including for bad flags, a missing `--at` or an unknown subcommand (exit 64, never argparse usage text; only `--help` prints usage and exits 0): `{"ok", "action", "dry_run", "item" | "items", "error": {"code","message"} | null}`. `list --format jsonl` prints one item per line instead. Progress text goes to stderr. Item keys: `scheduled_id`, `class_id`, `title`, `instructor`, `discipline`, `duration_min`, `start_local`, `start_iso`, `start_utc`, `is_scheduled`.
 
 | Exit | Error code | Meaning |
 |------|-----------|---------|
 | 0 | none | Done and read back from the schedule (or the dry run passed) |
-| 2 | `AUTH` | Credentials missing, login failed, or the gateway rejected the token (HTTP 401/403); retry with `--refresh-session` (add `--headed` if login needs a browser) |
-| 3 | `API_ERROR`, or Peloton's own code (e.g. `CLASS_NOT_FOUND`) | Peloton refused, or an HTTP/GraphQL error. A `move` or `remove` of an unknown scheduled id is exit 3, also under `--dry-run` |
+| 2 | `AUTH` | Credentials missing (`PELOTON_EMAIL`/`PELOTON_PASSWORD` unset; the caller must inject them), login failed, or Peloton rejected the token (HTTP 401/403 from the gateway or the REST API); an expired session is fixed with `--refresh-session` (add `--headed` if login needs a browser) |
+| 3 | `API_ERROR`, `INTERNAL`, or Peloton's own code (e.g. `CLASS_NOT_FOUND`) | Peloton refused, or an HTTP/GraphQL error (including a schedule read that returns no user or an unexpected union member). `INTERNAL` is an unexpected failure inside the tool. A `move` or `remove` of an unknown scheduled id is exit 3, also under `--dry-run`. **On any exit 3, run `list` before retrying a write** |
 | 4 | `DUPLICATE` | `add` only: the class is already scheduled at that time; the existing item is in `item` |
 | 5 | `NOT_CONFIRMED` | Peloton accepted the change but the schedule did not show it after about 5 reads |
-| 64 | `BAD_INPUT` | Unreadable time, unknown timezone, nonexistent DST time, past time, outside the 14-day window, or a workout URL given to `--class` |
+| 64 | `BAD_INPUT` | Missing or unknown flags or subcommand, `--days` below 1 or not a number, unknown `--timezone`, unreadable time, a date-only time or one with non-zero seconds, nonexistent DST time, past time, outside the 14-day window, or a workout URL given to `--class` (resolve it with `peloton-class-resolve.sh --workout-id <url>` first) |
 
-- **Times are a wall clock in `--timezone`** (default `America/Los_Angeles`) when given as `YYYY-MM-DD HH:MM`. A full ISO-8601 timestamp with an offset or `Z` is used as given and `--timezone` only affects display. Nothing is rounded: any minute is allowed. A time that does not exist (spring-forward gap) is exit 64; an ambiguous fall-back time resolves to the first occurrence, and the offset shows in `start_local`/`start_iso`.
+- **Times are a wall clock in `--timezone`** (default `America/Los_Angeles`) when given as `YYYY-MM-DD HH:MM`. A full ISO-8601 timestamp with an offset or `Z` is used as given and `--timezone` only affects display. Nothing is rounded: any minute is allowed, but the time must include hours and minutes (`2026-12-05` alone is refused) and seconds must be `:00` or absent. A time that does not exist (spring-forward gap) is exit 64; an ambiguous fall-back time resolves to the first occurrence, and the offset shows in `start_local`/`start_iso`.
 - **The tool enforces the window, not the server.** Starts must be in the future and at most 14 days ahead, else exit 64 (the server accepts both a past time and day 15).
 - **Duplicates:** `add` refuses a class already on the schedule whose start is within the class's length of the requested start (exact same second when the length is unknown), with exit 4 and the existing item. Use `move` to change the time.
 - **After a timeout or exit 5, run `list` before retrying `add`.** The add may have landed; a retry then returns exit 4 with the existing item rather than a second copy, but check anyway.
 - **`move` returns a new `scheduled_id`.** The old id is dead afterwards; the item carries `previous_scheduled_id`. Use the new id for any later `move` or `remove`.
-- **`--dry-run` checks everything and sends no change:** input, window, duplicate check and (for `move`/`remove`) that the scheduled id exists. `add --dry-run` returns the class title, instructor, duration and the start in all three time forms under `item`.
+- **`--dry-run` checks everything and sends no change:** input, window, duplicate check and (for `move`/`remove`) that the scheduled id exists. `add --dry-run` returns `class_id`, `title`, `instructor`, `duration_min` and the start in all three time forms under `item`; `move --dry-run` returns the normal item with the NEW start in `start_*` and the old one in `previous_start_local`/`previous_start_utc`. A removed item reports `is_scheduled: false`.
 
 ## Gotchas
 
