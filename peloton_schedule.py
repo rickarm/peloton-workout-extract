@@ -1,11 +1,34 @@
-"""Peloton schedule CLI: time parsing and window checks (commands are added in later tasks)."""
+"""Peloton schedule CLI: put classes on the Peloton schedule (add, list).
 
-from datetime import datetime, timezone
+Exit codes: 0 done and verified, 2 credentials, 3 Peloton refused or API error,
+4 duplicate, 5 read-back did not confirm, 64 bad input. Every result is one JSON
+object on stdout; progress text goes to stderr.
+"""
+
+import argparse
+import json
+import sys
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from peloton_graphql import WINDOW, time_views
+from peloton_api import DEFAULT_CLASS_TZ, PelotonAPI, PelotonAPIError
+from peloton_class_resolve import class_id_from_text
+from peloton_graphql import (
+    WINDOW,
+    AuthError,
+    ScheduleClient,
+    ScheduleRefused,
+    _parse,
+    normalize_item,
+    time_views,
+)
+from peloton_workout_ids import get_token
 
-__all__ = ["BadInput", "check_window", "parse_at", "time_views"]
+__all__ = ["BadInput", "check_window", "find_duplicate", "main", "parse_at", "time_views", "wait_for"]
+
+WAIT_PAUSE = 1.0
 
 
 class BadInput(ValueError):
@@ -43,3 +66,173 @@ def check_window(start: datetime, now: datetime) -> None:
             f"{start.isoformat()} is more than {WINDOW.days} days ahead; "
             f"Peloton only allows scheduling up to {WINDOW.days} days out"
         )
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def make_clients(refresh: bool, headed: bool) -> tuple[ScheduleClient, PelotonAPI, str]:
+    try:
+        token = get_token(refresh, headed)
+    except PelotonAPIError as e:
+        raise AuthError(str(e)) from e
+    api = PelotonAPI(token)
+    return ScheduleClient(token), api, api.user_id()
+
+
+def find_duplicate(items: list[dict], class_id: str, start: datetime, duration_s: int) -> dict | None:
+    """First raw item for class_id starting within duration_s of start, else None."""
+    for item in items:
+        cls = item.get("pelotonClass") or {}
+        if cls.get("classId") != class_id:
+            continue
+        if abs((_parse(item["scheduledStartTime"]) - start).total_seconds()) < duration_s:
+            return item
+    return None
+
+
+def wait_for(
+    predicate: Callable[[list[dict]], bool],
+    fetch: Callable[[], list[dict]],
+    tries: int = 5,
+    pause: float = 1.0,
+) -> list[dict] | None:
+    """Poll fetch() until predicate(items) holds; None if it never does."""
+    for attempt in range(tries):
+        items = fetch()
+        if predicate(items):
+            return items
+        if attempt < tries - 1 and pause:
+            time.sleep(pause)
+    return None
+
+
+class _Exit(Exception):
+    def __init__(self, code: int, err_code: str, message: str, item=None):
+        super().__init__(message)
+        self.code, self.err_code, self.message, self.item = code, err_code, message, item
+
+
+def _result(action: str, dry_run: bool, *, item=None, items=None, error=None) -> dict:
+    out = {"ok": error is None, "action": action, "dry_run": dry_run}
+    if items is not None:
+        out["items"] = items
+    else:
+        out["item"] = item
+    out["error"] = error
+    return out
+
+
+def _fetch_window(client: ScheduleClient, user_id: str, now: datetime, days: int) -> list[dict]:
+    return client.scheduled(user_id, now, now + timedelta(days=days))
+
+
+def _cmd_list(args, now: datetime) -> tuple[int, dict, list | None]:
+    client, _api, user_id = make_clients(args.refresh_session, args.headed)
+    raw = _fetch_window(client, user_id, now, args.days)
+    items = [normalize_item(r, args.timezone) for r in raw if r.get("isScheduled")]
+    items.sort(key=lambda i: i["start_utc"])
+    return 0, _result("list", False, items=items), items
+
+
+def _cmd_add(args, now: datetime) -> tuple[int, dict, list | None]:
+    try:
+        class_id = class_id_from_text(args.cls)
+    except ValueError as e:
+        raise BadInput(str(e)) from None
+    start = parse_at(args.at, args.timezone)
+    check_window(start, now)
+
+    client, api, user_id = make_clients(args.refresh_session, args.headed)
+    ride = (api.ride_details(class_id) or {}).get("ride") or {}
+    duration_s = ride.get("duration") or 0
+    existing = _fetch_window(client, user_id, now, WINDOW.days + 1)
+    dup = find_duplicate(existing, class_id, start, duration_s)
+    if dup:
+        raise _Exit(4, "DUPLICATE", "this class is already scheduled at that time", normalize_item(dup, args.timezone))
+
+    if args.dry_run:
+        instructor = ride.get("instructor") or {}
+        planned = {
+            "planned": class_id,
+            "title": ride.get("title"),
+            "instructor": instructor.get("name") if isinstance(instructor, dict) else None,
+            "duration_min": round(duration_s / 60) if duration_s else None,
+            **time_views(start, args.timezone),
+        }
+        return 0, _result("add", True, item=planned), None
+
+    client.add(class_id, start)
+
+    def landed(items: list[dict]) -> bool:
+        return any(
+            (i.get("pelotonClass") or {}).get("classId") == class_id
+            and int(_parse(i["scheduledStartTime"]).timestamp()) == int(start.timestamp())
+            for i in items
+        )
+
+    found = wait_for(landed, lambda: _fetch_window(client, user_id, now, WINDOW.days + 1), tries=5, pause=WAIT_PAUSE)
+    if found is None:
+        raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the add but the schedule does not show it yet; check before retrying")
+    confirmed = next(i for i in found if (i.get("pelotonClass") or {}).get("classId") == class_id and int(_parse(i["scheduledStartTime"]).timestamp()) == int(start.timestamp()))
+    return 0, _result("add", False, item=normalize_item(confirmed, args.timezone)), None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--timezone", default=DEFAULT_CLASS_TZ)
+    common.add_argument("--refresh-session", action="store_true")
+    common.add_argument("--headed", action="store_true")
+    common.add_argument("--format", choices=["json", "jsonl"], default="json")
+    parser = argparse.ArgumentParser(prog="peloton-schedule", description="Manage the Peloton class schedule.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    add = sub.add_parser("add", parents=[common], help="schedule a class")
+    add.add_argument("--class", dest="cls", required=True, help="class URL or 32-hex class id")
+    add.add_argument("--at", required=True, help="'YYYY-MM-DD HH:MM' in --timezone, or ISO-8601 with offset")
+    add.add_argument("--dry-run", action="store_true")
+    lst = sub.add_parser("list", parents=[common], help="list scheduled classes")
+    lst.add_argument("--days", type=int, default=14)
+    return parser
+
+
+def _emit(payload: dict) -> None:
+    print(json.dumps(payload))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handler = {"add": _cmd_add, "list": _cmd_list}[args.command]
+    dry = bool(getattr(args, "dry_run", False))
+
+    def fail(code: int, err_code: str, message: str, item=None) -> int:
+        _emit(_result(args.command, dry, item=item, items=[] if args.command == "list" else None,
+                      error={"code": err_code, "message": message}))
+        return code
+
+    try:
+        code, payload, items = handler(args, _now())
+    except _Exit as e:
+        return fail(e.code, e.err_code, e.message, e.item)
+    except (BadInput, ValueError) as e:
+        return fail(64, "BAD_INPUT", str(e))
+    except AuthError as e:
+        return fail(2, "AUTH", str(e))
+    except SystemExit as e:
+        if e.code == 2:
+            return fail(2, "AUTH", "Peloton credentials are missing; log in with --refresh-session --headed")
+        raise
+    except ScheduleRefused as e:
+        return fail(3, e.code, e.message)
+    except PelotonAPIError as e:
+        return fail(3, "API_ERROR", str(e))
+    if args.command == "list" and args.format == "jsonl":
+        for item in items or []:
+            print(json.dumps(item))
+    else:
+        _emit(payload)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
