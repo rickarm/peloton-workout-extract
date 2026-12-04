@@ -1,4 +1,4 @@
-"""Peloton schedule CLI: put classes on the Peloton schedule (add, list).
+"""Peloton schedule CLI: put classes on the Peloton schedule (add, list, move, remove).
 
 Exit codes: 0 done and verified, 2 credentials, 3 Peloton refused or API error,
 4 duplicate, 5 read-back did not confirm, 64 bad input. Every result is one JSON
@@ -82,12 +82,19 @@ def make_clients(refresh: bool, headed: bool) -> tuple[ScheduleClient, PelotonAP
 
 
 def find_duplicate(items: list[dict], class_id: str, start: datetime, duration_s: int) -> dict | None:
-    """First raw item for class_id starting within duration_s of start, else None."""
+    """First raw item for class_id starting within duration_s of start, else None.
+
+    With no known duration (0 or missing) only an exactly equal start (to the second) counts.
+    """
     for item in items:
         cls = item.get("pelotonClass") or {}
         if cls.get("classId") != class_id:
             continue
-        if abs((_parse(item["scheduledStartTime"]) - start).total_seconds()) < duration_s:
+        gap = abs((_parse(item["scheduledStartTime"]) - start).total_seconds())
+        if duration_s and duration_s > 0:
+            if gap < duration_s:
+                return item
+        elif int(_parse(item["scheduledStartTime"]).timestamp()) == int(start.timestamp()):
             return item
     return None
 
@@ -179,6 +186,65 @@ def _cmd_add(args, now: datetime) -> tuple[int, dict, list | None]:
     return 0, _result("add", False, item=normalize_item(confirmed, args.timezone)), None
 
 
+def _find_by_id(items: list[dict], scheduled_id: str) -> dict | None:
+    return next((i for i in items if i.get("id") == scheduled_id and i.get("isScheduled", True)), None)
+
+
+def _class_id_of(raw: dict) -> str | None:
+    return (raw.get("pelotonClass") or {}).get("classId")
+
+
+def _same_second(raw: dict, start: datetime) -> bool:
+    return int(_parse(raw["scheduledStartTime"]).timestamp()) == int(start.timestamp())
+
+
+def _cmd_move(args, now: datetime) -> tuple[int, dict, list | None]:
+    start = parse_at(args.at, args.timezone)
+    check_window(start, now)
+
+    client, _api, user_id = make_clients(args.refresh_session, args.headed)
+    fetch = lambda: _fetch_window(client, user_id, now, WINDOW.days + 1)  # noqa: E731
+    current = _find_by_id(fetch(), args.scheduled_id)
+
+    if args.dry_run:
+        if current is None:
+            raise _Exit(3, "CLASS_NOT_FOUND", "no scheduled class with that id; nothing to move")
+        planned = {**normalize_item(current, args.timezone), "planned_start": time_views(start, args.timezone)}
+        return 0, _result("move", True, item=planned), None
+
+    response = client.reschedule(args.scheduled_id, start)
+    class_id = _class_id_of(current) if current else None
+    class_id = class_id or _class_id_of(response)
+
+    def landed(items: list[dict]) -> bool:
+        return any(_class_id_of(i) == class_id and _same_second(i, start) for i in items)
+
+    found = wait_for(landed, fetch, tries=5, pause=WAIT_PAUSE)
+    if found is None:
+        raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the move but the schedule does not show it yet; check before retrying")
+    confirmed = next(i for i in found if _class_id_of(i) == class_id and _same_second(i, start))
+    item = {**normalize_item(confirmed, args.timezone), "previous_scheduled_id": args.scheduled_id}
+    return 0, _result("move", False, item=item), None
+
+
+def _cmd_remove(args, now: datetime) -> tuple[int, dict, list | None]:
+    client, _api, user_id = make_clients(args.refresh_session, args.headed)
+    fetch = lambda: _fetch_window(client, user_id, now, WINDOW.days + 1)  # noqa: E731
+    current = _find_by_id(fetch(), args.scheduled_id)
+    item = normalize_item(current, args.timezone) if current else {"scheduled_id": args.scheduled_id}
+
+    if args.dry_run:
+        if current is None:
+            raise _Exit(3, "CLASS_NOT_FOUND", "no scheduled class with that id; nothing to remove")
+        return 0, _result("remove", True, item=item), None
+
+    client.remove(args.scheduled_id)
+    gone = wait_for(lambda items: _find_by_id(items, args.scheduled_id) is None, fetch, tries=5, pause=WAIT_PAUSE)
+    if gone is None:
+        raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the removal but the class is still on the schedule; check before retrying")
+    return 0, _result("remove", False, item=item), None
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--timezone", default=DEFAULT_CLASS_TZ)
@@ -193,6 +259,13 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--dry-run", action="store_true")
     lst = sub.add_parser("list", parents=[common], help="list scheduled classes")
     lst.add_argument("--days", type=int, default=14)
+    mv = sub.add_parser("move", parents=[common], help="move a scheduled class to another time")
+    mv.add_argument("--scheduled-id", required=True, help="scheduled id from 'list' (a move returns a new id)")
+    mv.add_argument("--at", required=True, help="'YYYY-MM-DD HH:MM' in --timezone, or ISO-8601 with offset")
+    mv.add_argument("--dry-run", action="store_true")
+    rm = sub.add_parser("remove", parents=[common], help="remove a class from the schedule")
+    rm.add_argument("--scheduled-id", required=True)
+    rm.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -202,7 +275,7 @@ def _emit(payload: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    handler = {"add": _cmd_add, "list": _cmd_list}[args.command]
+    handler = {"add": _cmd_add, "list": _cmd_list, "move": _cmd_move, "remove": _cmd_remove}[args.command]
     dry = bool(getattr(args, "dry_run", False))
 
     def fail(code: int, err_code: str, message: str, item=None) -> int:
@@ -214,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         code, payload, items = handler(args, _now())
     except _Exit as e:
         return fail(e.code, e.err_code, e.message, e.item)
-    except (BadInput, ValueError) as e:
+    except BadInput as e:
         return fail(64, "BAD_INPUT", str(e))
     except AuthError as e:
         return fail(2, "AUTH", str(e))
@@ -226,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
         return fail(3, e.code, e.message)
     except PelotonAPIError as e:
         return fail(3, "API_ERROR", str(e))
+    except Exception as e:  # noqa: BLE001 - output must stay JSON whatever goes wrong
+        return fail(3, "API_ERROR", f"{type(e).__name__}: {e}")
     if args.command == "list" and args.format == "jsonl":
         for item in items or []:
             print(json.dumps(item))
