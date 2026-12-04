@@ -89,6 +89,43 @@ score-matching for any workout whose ID is known. The class link is a fact
   "Power Zone Ride" splits across PZ Max and Threshold. Classifying it needs
   the planned zone distribution. Nothing here writes that field.
 
+## Scheduling (GraphQL gateway)
+
+Findings from a live spike on 2026-12-03/04 (add, list, move, remove, edge
+cases on a real account; schedule restored afterwards). Fixtures in
+`tests/fixtures/schedule/` are those payloads with synthetic ids and titles.
+
+- **Endpoint:** `POST https://gql-graphql-gateway.prod.k8s.onepeloton.com/graphql`
+  with `Authorization: Bearer <token>` (same Auth0 token as the REST API),
+  `Peloton-Platform: web`, `Content-Type: application/json`. Body:
+  `{"operationName", "query", "variables"}`.
+- **Schema traps (each returned HTTP 400 until fixed):**
+  - `pelotonClass.instructor` is only on concrete types: select it as
+    `... on OnDemandInstructorClass { instructor { name } } ... on LiveClass { instructor { name } }`.
+  - `user(id).scheduledClasses(...)` returns a union: select
+    `... on ScheduledClassList { scheduledClasses { ... } }`.
+  - Schema errors come back as **HTTP 400** with a GraphQL `errors` array in
+    the body, not HTTP 200.
+- **`AddClassToSchedule.$id` takes the encoded class id**:
+  `base64(json.dumps({"home_peloton_id": None, "ride_id": <32-hex>, "studio_peloton_id": None, "type": "on_demand"}))`
+  (python default spacing). Accepted on the first try.
+- **`$startTime`:** ISO UTC with milliseconds, `2026-12-05T15:00:00.000Z`.
+  Responses use the same format.
+- **user id** for `user(id:)` is the `/api/me` id.
+- **The server enforces almost nothing.** It accepted an add 15 days out, at
+  an odd minute (`:07`), and in the past. The two-week limit exists only in
+  the web UI, so the CLI must enforce the window and reject past times
+  itself. Any minute is allowed.
+- **Exact duplicate add** (same class, same start) returns success and does
+  not create a second item. Adds at different times do create separate items.
+- **Move (`RescheduleClass`) returns a NEW scheduled id** (it encodes the
+  start time). The old id is dead afterwards.
+- **Remove** returns `{id, isScheduled: false}`; the item then disappears
+  from `UserScheduledClasses`.
+- **Unknown or removed scheduled id:** move and remove return the error
+  union with `code: "CLASS_NOT_FOUND"` (HTTP 200).
+- **Read-back:** writes were visible in the list immediately (next request).
+
 ## Gotchas
 
 - Cookie banner appears on first visit even with saved session — script dismisses it automatically

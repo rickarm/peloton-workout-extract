@@ -58,7 +58,8 @@
 **Interfaces:**
 - Consumes: `peloton_api.PelotonAPIError`, `peloton_api.USER_AGENT`; fixtures from Task 0.
 - Produces:
-  - `GATEWAY_URL: str`; constants from Task 0 step 9.
+  - `GATEWAY_URL: str`; constants from Task 0 (recorded in `CLAUDE.md` "Scheduling"): `ADD_ID_FORM = "encoded"`, `REMOVED_SHOWS_UNSCHEDULED = False` (removed items vanish from the list), `WINDOW = timedelta(days=14)` (enforced by us only; the server allows more), `MINUTE_STEP = None` (any minute).
+  - Working operation documents: copy them from the spike's `Q_LIST`, `Q_ADD`, `Q_MOVE`, `Q_RM` (given to you as a file), which include the two union/inline-fragment fixes in `CLAUDE.md`.
   - `class AuthError(PelotonAPIError)`; `class ScheduleRefused(PelotonAPIError)` with `.code: str`, `.message: str`.
   - `encode_class_id(ride_id: str) -> str`; `decode_id(opaque: str) -> dict` (returns `{}` on undecodable input).
   - `normalize_item(raw: dict, tz_name: str) -> dict` with keys `scheduled_id, class_id, title, instructor, discipline, duration_min, start_local, start_iso, start_utc, is_scheduled`.
@@ -70,7 +71,8 @@
   - `test_execute_sends_headers_and_body`: captured request has `Authorization: Bearer t`, `Peloton-Platform: web`, JSON body with `operationName`, `query`, `variables`.
   - `test_execute_auth_error`: HTTP 401 raises `AuthError` whose message contains `--refresh-session`.
   - `test_execute_graphql_errors`: 200 with `{"errors":[{"message":"boom"}]}` raises `PelotonAPIError` containing `boom`.
-  - `test_add_refused_maps_error_union`: fixture error payload raises `ScheduleRefused` with the fixture's `code`.
+  - `test_execute_http_400_with_errors_body`: HTTP 400 whose body is `{"errors":[{"message":"Cannot query field"}]}` raises `PelotonAPIError` (not `AuthError`) containing `Cannot query field`.
+  - `test_move_refused_maps_error_union`: `move_not_found.json` raises `ScheduleRefused` with `code == "CLASS_NOT_FOUND"`; same for `remove_not_found.json`.
   - `test_add_uses_id_form`: request variables `$id` equals `encode_class_id(R)` when `ADD_ID_FORM == "encoded"` (else `R`), and `$startTime` uses the Task 0 format.
   - `test_normalize_item`: fixture item → `start_local` like `2026-12-05 07:00 (PST)`, `start_utc` ending `Z`, `duration_min == 45`.
 - [ ] **Step 2:** Run `uv run --with pytest pytest tests/test_peloton_graphql.py -q`; expect import failure.
@@ -95,7 +97,7 @@
   - `test_parse_ambiguous_dst_first_occurrence`: `parse_at("2026-11-01 01:30", ...).utcoffset() == timedelta(hours=-7)`.
   - `test_parse_garbage_rejected`: `"tomorrow 7am"` raises `BadInput`.
   - `test_window_past_rejected`, `test_window_beyond_rejected` (now + WINDOW + 1 min), `test_window_inside_ok` (now + 1 day).
-  - `test_minute_step_rejected_names_neighbours` (only if `MINUTE_STEP`): `:07` with step 5 raises `BadInput` whose message contains `07:05` and `07:10`.
+  - `test_odd_minute_accepted`: `parse_at("2026-12-05 07:07", ...)` succeeds (`MINUTE_STEP` is None).
 - [ ] **Step 2:** Run; expect failures.
 - [ ] **Step 3:** Implement. Nonexistent-time check: convert to UTC and back; if the wall clock changes, it did not exist.
 - [ ] **Step 4:** Run tests and ruff; clean.
@@ -138,10 +140,10 @@
 - Produces: subcommands `move --scheduled-id ID --at TIME` and `remove --scheduled-id ID`, both with `--dry-run`.
 
 - [ ] **Step 1: Write failing tests:**
-  - `test_move_verified_reports_live_id`: after reschedule, list shows same class at new time (with a new id if Task 0 found ids change); exit 0; `item.scheduled_id` is the live one.
+  - `test_move_verified_reports_live_id`: reschedule returns a NEW scheduled id (Task 0 finding); list shows same class at new time under that id; exit 0; `item.scheduled_id` is the new id, and the output also carries `previous_scheduled_id`.
   - `test_move_unknown_id_exit_3`: `ScheduleRefused` (`ScheduledClassDoesNotExistError`) → exit 3.
   - `test_move_window_checked_locally`: time 20 days out → exit 64, reschedule never called.
-  - `test_remove_verified_gone`: item absent (or `isScheduled: false`, per constant) after remove → exit 0.
+  - `test_remove_verified_gone`: item absent from the list after remove → exit 0.
   - `test_remove_still_present_exit_5`.
   - `test_move_and_remove_dry_run_send_nothing`.
 - [ ] **Step 2:** Run; expect failures.
