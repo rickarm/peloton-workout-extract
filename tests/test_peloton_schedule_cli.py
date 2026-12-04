@@ -431,3 +431,67 @@ def test_missing_credentials_message_names_env_vars(capsys):
         code = ps.main(["list"])
     msg = json.loads(capsys.readouterr().out)["error"]["message"]
     assert code == 2 and "PELOTON_EMAIL" in msg and "PELOTON_PASSWORD" in msg
+
+
+# ---- cleanup: move read-back by new id, remove of an unseen id, --at help ----
+def test_move_preexisting_same_class_at_new_start_is_not_confirmation(capsys):
+    decoy = raw_items()[0]
+    decoy["id"] = "DECOY" + ITEM_ID[5:]
+    decoy["scheduledStartTime"] = "2026-12-07T16:00:00.000Z"
+    client = FakeSchedule(raw_items() + [decoy])
+    client.move_lands = False
+    code, out = run(["move", "--scheduled-id", ITEM_ID, "--at", NEW_AT], client, capsys=capsys)
+    assert code == 5
+    assert out["error"]["code"] == "NOT_CONFIRMED"
+
+
+def test_move_normal_reports_new_id_with_decoy_present(capsys):
+    decoy = raw_items()[0]
+    decoy["id"] = "DECOY" + ITEM_ID[5:]
+    decoy["scheduledStartTime"] = "2026-12-07T16:00:00.000Z"
+    client = FakeSchedule(raw_items() + [decoy])
+    code, out = run(["move", "--scheduled-id", ITEM_ID, "--at", NEW_AT], client, capsys=capsys)
+    assert code == 0
+    assert out["item"]["scheduled_id"] == "NEWID" + ITEM_ID[5:]
+
+
+def test_move_unknown_class_and_no_response_id_is_not_confirmed(capsys):
+    class NoIdClient(FakeSchedule):
+        def reschedule(self, scheduled_id, start):
+            self.move_calls.append((scheduled_id, start))
+            return {}
+
+    client = NoIdClient([])
+    code, out = run(["move", "--scheduled-id", "ghost", "--at", NEW_AT], client, capsys=capsys)
+    assert code == 5
+    assert out["error"]["code"] == "NOT_CONFIRMED"
+
+
+def test_remove_unseen_id_peloton_accepts_is_not_confirmed(capsys):
+    class AcceptsAnything(FakeSchedule):
+        def remove(self, scheduled_id):
+            self.remove_calls.append(scheduled_id)
+            return {"id": scheduled_id, "isScheduled": False}
+
+    client = AcceptsAnything([])
+    code, out = run(["remove", "--scheduled-id", "ghost"], client, capsys=capsys)
+    assert code == 5
+    assert client.remove_calls == ["ghost"]
+    assert out["error"]["code"] == "NOT_CONFIRMED"
+    assert "not on the schedule" in out["error"]["message"]
+    assert out["item"] == {"scheduled_id": "ghost"}
+
+
+def test_remove_unseen_id_peloton_refuses_passes_code_through(capsys):
+    client = FakeSchedule([])
+    code, out = run(["remove", "--scheduled-id", "ghost"], client, capsys=capsys)
+    assert code == 3
+    assert client.remove_calls == ["ghost"]
+    assert out["error"]["code"] == "CLASS_NOT_FOUND"
+
+
+def test_add_help_explains_at_refusals(capsys):
+    with pytest.raises(SystemExit):
+        ps.main(["add", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "date alone" in text and "14 days" in text

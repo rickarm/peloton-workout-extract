@@ -253,16 +253,21 @@ def _cmd_move(args, now: datetime) -> tuple[int, dict, list | None]:
         return 0, _result("move", True, item=planned), None
 
     response = client.reschedule(args.scheduled_id, start)
+    new_id = (response or {}).get("id")
     class_id = _class_id_of(current) if current else None
-    class_id = class_id or _class_id_of(response)
+    class_id = class_id or _class_id_of(response or {})
+    if not new_id and class_id is None:
+        raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the move but returned no new id and the class is unknown, so it cannot be confirmed; run list before retrying")
 
-    def landed(items: list[dict]) -> bool:
-        return any(_class_id_of(i) == class_id and _same_second(i, start) for i in items)
+    def matches(i: dict) -> bool:
+        if new_id:
+            return i.get("id") == new_id and _same_second(i, start)
+        return _class_id_of(i) == class_id and _same_second(i, start)
 
-    found = wait_for(landed, fetch, tries=5, pause=WAIT_PAUSE)
+    found = wait_for(lambda items: any(matches(i) for i in items), fetch, tries=5, pause=WAIT_PAUSE)
     if found is None:
         raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the move but the schedule does not show it yet; check before retrying")
-    confirmed = next(i for i in found if _class_id_of(i) == class_id and _same_second(i, start))
+    confirmed = next(i for i in found if matches(i))
     item = {**normalize_item(confirmed, args.timezone), "previous_scheduled_id": args.scheduled_id}
     return 0, _result("move", False, item=item), None
 
@@ -279,6 +284,13 @@ def _cmd_remove(args, now: datetime) -> tuple[int, dict, list | None]:
         return 0, _result("remove", True, item=item), None
 
     client.remove(args.scheduled_id)
+    if current is None:
+        raise _Exit(
+            5,
+            "NOT_CONFIRMED",
+            "Peloton accepted the removal but the class was not on the schedule in the listed window, so the tool could not confirm it; run list to check",
+            item,
+        )
     item = {**item, "is_scheduled": False}
     gone = wait_for(lambda items: _find_by_id(items, args.scheduled_id) is None, fetch, tries=5, pause=WAIT_PAUSE)
     if gone is None:
@@ -293,6 +305,12 @@ class _Parser(argparse.ArgumentParser):
         raise BadInput(f"{message} (see --help)")
 
 
+HELP_AT = (
+    "'YYYY-MM-DD HH:MM' (wall clock in --timezone) or ISO-8601 with offset or Z; "
+    "a date alone and seconds other than :00 are refused; must be in the future, within 14 days"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = _Parser(add_help=False)
     common.add_argument("--timezone", default=DEFAULT_CLASS_TZ)
@@ -303,13 +321,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     add = sub.add_parser("add", parents=[common], help="schedule a class")
     add.add_argument("--class", dest="cls", required=True, help="class URL or 32-hex class id")
-    add.add_argument("--at", required=True, help="'YYYY-MM-DD HH:MM' in --timezone, or ISO-8601 with offset")
+    add.add_argument("--at", required=True, help=HELP_AT)
     add.add_argument("--dry-run", action="store_true")
     lst = sub.add_parser("list", parents=[common], help="list scheduled classes")
     lst.add_argument("--days", type=int, default=14)
     mv = sub.add_parser("move", parents=[common], help="move a scheduled class to another time")
     mv.add_argument("--scheduled-id", required=True, help="scheduled id from 'list' (a move returns a new id)")
-    mv.add_argument("--at", required=True, help="'YYYY-MM-DD HH:MM' in --timezone, or ISO-8601 with offset")
+    mv.add_argument("--at", required=True, help=HELP_AT)
     mv.add_argument("--dry-run", action="store_true")
     rm = sub.add_parser("remove", parents=[common], help="remove a class from the schedule")
     rm.add_argument("--scheduled-id", required=True)
