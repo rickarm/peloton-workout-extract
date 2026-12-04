@@ -28,7 +28,7 @@ pelotonClass { id classId title fitnessDiscipline { slug displayName } ... on On
 _ERRS = """... on ScheduledClassDoesNotExistError { code message }
 ... on CannotScheduleClassError { code message }"""
 
-Q_LIST = "query UserScheduledClasses($id: ID!, $startTime: DateTime!, $endTime: DateTime!) { user(id: $id) { scheduledClasses(input: {startTime: $startTime, endTime: $endTime}) { ... on ScheduledClassList { scheduledClasses { %s } } } } }" % _ITEM
+Q_LIST = "query UserScheduledClasses($id: ID!, $startTime: DateTime!, $endTime: DateTime!) { user(id: $id) { scheduledClasses(input: {startTime: $startTime, endTime: $endTime}) { __typename ... on ScheduledClassList { scheduledClasses { %s } } } } }" % _ITEM
 Q_ADD = "mutation AddClassToSchedule($id: ID!, $startTime: DateTime!) { addClassToSchedule(scheduledClassInput: {id: $id, scheduledStartTime: $startTime}) { ... on ScheduledClass { %s } %s } }" % (_ITEM, _ERRS)
 Q_MOVE = "mutation RescheduleClass($id: ID!, $startTime: DateTime!) { rescheduleClass(rescheduleClassInput: {id: $id, scheduledStartTime: $startTime}) { ... on ScheduledClass { %s } %s } }" % (_ITEM, _ERRS)
 Q_RM = "mutation RemoveClassFromSchedule($id: String!) { removeClassFromSchedule(scheduledClassId: $id) { ... on ScheduledClass { id isScheduled } %s } }" % _ERRS
@@ -157,8 +157,14 @@ class ScheduleClient:
 
     def scheduled(self, user_id: str, start: datetime, end: datetime) -> list[dict]:
         body = self.execute("UserScheduledClasses", Q_LIST, {"id": user_id, "startTime": _fmt(start), "endTime": _fmt(end)})
-        sc = (((body.get("data") or {}).get("user") or {}).get("scheduledClasses")) or {}
-        return sc.get("scheduledClasses") or []
+        user = (body.get("data") or {}).get("user")
+        if not isinstance(user, dict):
+            raise PelotonAPIError("Peloton gateway returned no user for the schedule query; cannot read the schedule")
+        sc = user.get("scheduledClasses")
+        if not isinstance(sc, dict) or "scheduledClasses" not in sc:
+            kind = sc.get("__typename") if isinstance(sc, dict) else None
+            raise PelotonAPIError(f"Peloton gateway returned {kind or 'an unexpected result'} instead of a schedule list")
+        return sc["scheduledClasses"] or []
 
     def add(self, ride_id: str, start: datetime) -> dict:
         cid = encode_class_id(ride_id) if ADD_ID_FORM == "encoded" else ride_id

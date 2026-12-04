@@ -186,3 +186,19 @@ def test_execute_read_timeout_raises_api_error():
         with pytest.raises(PelotonAPIError, match="may or may not have landed") as e:
             pg.ScheduleClient("t").execute("Op", "q", {})
     assert not isinstance(e.value, pg.AuthError)
+
+
+def test_scheduled_null_user_raises():
+    p, _ = patch_urlopen({"data": {"user": None}})
+    with p, pytest.raises(PelotonAPIError, match="user"):
+        pg.ScheduleClient("t").scheduled("u1", START, START)
+
+
+def test_scheduled_wrong_union_member_raises():
+    p, _ = patch_urlopen({"data": {"user": {"scheduledClasses": {"__typename": "SomeError"}}}})
+    with p, pytest.raises(PelotonAPIError, match="SomeError"):
+        pg.ScheduleClient("t").scheduled("u1", START, START)
+
+
+def test_scheduled_query_selects_typename():
+    assert "__typename" in pg.Q_LIST

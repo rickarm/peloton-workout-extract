@@ -1,14 +1,16 @@
 """Peloton schedule CLI: put classes on the Peloton schedule (add, list, move, remove).
 
 Exit codes: 0 done and verified, 2 credentials, 3 Peloton refused or API error,
-4 duplicate, 5 read-back did not confirm, 64 bad input. Every result is one JSON
+4 duplicate, 5 read-back did not confirm, 64 bad input (including bad flags). Every result is one JSON
 object on stdout; progress text goes to stderr.
 """
 
 import argparse
 import json
+import re
 import sys
 import time
+import urllib.error
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -35,13 +37,32 @@ class BadInput(ValueError):
     """User-facing input problem; the message is plain English an agent can relay."""
 
 
+_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:00(\.0+)?)?(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _auth_from_rest(e: PelotonAPIError) -> AuthError | None:
+    """An AuthError when a REST failure was a 401/403, else None."""
+    cause = e.__cause__
+    if isinstance(cause, urllib.error.HTTPError) and cause.code in (401, 403):
+        return AuthError(f"Peloton rejected the session (HTTP {cause.code}); run with --refresh-session")
+    return None
+
+
 def parse_at(text: str, tz_name: str) -> datetime:
-    """Parse 'YYYY-MM-DD HH:MM' (in tz_name) or ISO-8601 with offset/Z (used as given)."""
+    """Parse 'YYYY-MM-DD HH:MM' (in tz_name) or ISO-8601 with offset/Z (used as given).
+
+    Date-only values, week dates and non-zero seconds are refused rather than rounded.
+    """
     try:
         tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError, OSError):
         raise BadInput(f"unknown timezone {tz_name!r}") from None
     text = text.strip()
+    if not _AT_RE.match(text):
+        raise BadInput(
+            f"cannot read {text!r} as a time; use 'YYYY-MM-DD HH:MM' ({tz_name}) or "
+            "'YYYY-MM-DDTHH:MM[:00]' with an optional offset or Z; date-only values and non-zero seconds are not accepted"
+        )
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
@@ -78,7 +99,11 @@ def make_clients(refresh: bool, headed: bool) -> tuple[ScheduleClient, PelotonAP
     except PelotonAPIError as e:
         raise AuthError(str(e)) from e
     api = PelotonAPI(token)
-    return ScheduleClient(token), api, api.user_id()
+    try:
+        user_id = api.user_id()
+    except PelotonAPIError as e:
+        raise (_auth_from_rest(e) or e) from e
+    return ScheduleClient(token), api, user_id
 
 
 def find_duplicate(items: list[dict], class_id: str, start: datetime, duration_s: int) -> dict | None:
@@ -147,12 +172,21 @@ def _cmd_add(args, now: datetime) -> tuple[int, dict, list | None]:
     try:
         class_id = class_id_from_text(args.cls)
     except ValueError as e:
-        raise BadInput(str(e)) from None
+        msg = str(e)
+        if "--workout-id" in msg:
+            msg = (
+                f"that is a workout URL, not a class URL: {args.cls}. Resolve it to a class id first with "
+                "peloton-class-resolve.sh --workout-id <url>, then pass that id to --class"
+            )
+        raise BadInput(msg) from None
     start = parse_at(args.at, args.timezone)
     check_window(start, now)
 
     client, api, user_id = make_clients(args.refresh_session, args.headed)
-    ride = (api.ride_details(class_id) or {}).get("ride") or {}
+    try:
+        ride = (api.ride_details(class_id) or {}).get("ride") or {}
+    except PelotonAPIError as e:
+        raise (_auth_from_rest(e) or e) from e
     duration_s = ride.get("duration") or 0
     existing = _fetch_window(client, user_id, now, WINDOW.days + 1)
     dup = find_duplicate(existing, class_id, start, duration_s)
@@ -162,7 +196,7 @@ def _cmd_add(args, now: datetime) -> tuple[int, dict, list | None]:
     if args.dry_run:
         instructor = ride.get("instructor") or {}
         planned = {
-            "planned": class_id,
+            "class_id": class_id,
             "title": ride.get("title"),
             "instructor": instructor.get("name") if isinstance(instructor, dict) else None,
             "duration_min": round(duration_s / 60) if duration_s else None,
@@ -209,7 +243,13 @@ def _cmd_move(args, now: datetime) -> tuple[int, dict, list | None]:
     if args.dry_run:
         if current is None:
             raise _Exit(3, "CLASS_NOT_FOUND", "no scheduled class with that id; nothing to move")
-        planned = {**normalize_item(current, args.timezone), "planned_start": time_views(start, args.timezone)}
+        old = normalize_item(current, args.timezone)
+        planned = {
+            **old,
+            **time_views(start, args.timezone),
+            "previous_start_local": old["start_local"],
+            "previous_start_utc": old["start_utc"],
+        }
         return 0, _result("move", True, item=planned), None
 
     response = client.reschedule(args.scheduled_id, start)
@@ -239,19 +279,27 @@ def _cmd_remove(args, now: datetime) -> tuple[int, dict, list | None]:
         return 0, _result("remove", True, item=item), None
 
     client.remove(args.scheduled_id)
+    item = {**item, "is_scheduled": False}
     gone = wait_for(lambda items: _find_by_id(items, args.scheduled_id) is None, fetch, tries=5, pause=WAIT_PAUSE)
     if gone is None:
         raise _Exit(5, "NOT_CONFIRMED", "Peloton accepted the removal but the class is still on the schedule; check before retrying")
     return 0, _result("remove", False, item=item), None
 
 
+class _Parser(argparse.ArgumentParser):
+    """Argparse that reports usage errors as BadInput so they stay in the JSON contract."""
+
+    def error(self, message):
+        raise BadInput(f"{message} (see --help)")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    common = _Parser(add_help=False)
     common.add_argument("--timezone", default=DEFAULT_CLASS_TZ)
     common.add_argument("--refresh-session", action="store_true")
     common.add_argument("--headed", action="store_true")
     common.add_argument("--format", choices=["json", "jsonl"], default="json")
-    parser = argparse.ArgumentParser(prog="peloton-schedule", description="Manage the Peloton class schedule.")
+    parser = _Parser(prog="peloton-schedule", description="Manage the Peloton class schedule.")
     sub = parser.add_subparsers(dest="command", required=True)
     add = sub.add_parser("add", parents=[common], help="schedule a class")
     add.add_argument("--class", dest="cls", required=True, help="class URL or 32-hex class id")
@@ -274,16 +322,25 @@ def _emit(payload: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    handler = {"add": _cmd_add, "list": _cmd_list, "move": _cmd_move, "remove": _cmd_remove}[args.command]
-    dry = bool(getattr(args, "dry_run", False))
+    handlers = {"add": _cmd_add, "list": _cmd_list, "move": _cmd_move, "remove": _cmd_remove}
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    state = {"command": argv_list[0] if argv_list and argv_list[0] in handlers else "unknown", "dry": "--dry-run" in argv_list}
 
     def fail(code: int, err_code: str, message: str, item=None) -> int:
-        _emit(_result(args.command, dry, item=item, items=[] if args.command == "list" else None,
+        _emit(_result(state["command"], state["dry"], item=item, items=[] if state["command"] == "list" else None,
                       error={"code": err_code, "message": message}))
         return code
 
     try:
+        args = build_parser().parse_args(argv_list)
+        state["command"] = args.command
+        try:
+            ZoneInfo(args.timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise BadInput(f"unknown timezone {args.timezone!r}") from None
+        if args.command == "list" and args.days < 1:
+            raise BadInput("--days must be at least 1")
+        handler = handlers[args.command]
         code, payload, items = handler(args, _now())
     except _Exit as e:
         return fail(e.code, e.err_code, e.message, e.item)
@@ -293,14 +350,18 @@ def main(argv: list[str] | None = None) -> int:
         return fail(2, "AUTH", str(e))
     except SystemExit as e:
         if e.code == 2:
-            return fail(2, "AUTH", "Peloton credentials are missing; log in with --refresh-session --headed")
+            return fail(2, "AUTH", (
+                "Peloton credentials are missing: PELOTON_EMAIL and PELOTON_PASSWORD are not set. "
+                "The caller must inject them (for example with op run); "
+                "--refresh-session --headed is only the fix for an expired session"
+            ))
         raise
     except ScheduleRefused as e:
         return fail(3, e.code, e.message)
     except PelotonAPIError as e:
         return fail(3, "API_ERROR", str(e))
     except Exception as e:  # noqa: BLE001 - output must stay JSON whatever goes wrong
-        return fail(3, "API_ERROR", f"{type(e).__name__}: {e}")
+        return fail(3, "INTERNAL", f"{type(e).__name__}: {e}; a write may have landed, so run list before retrying")
     if args.command == "list" and args.format == "jsonl":
         for item in items or []:
             print(json.dumps(item))

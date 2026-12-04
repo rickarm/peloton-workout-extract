@@ -77,3 +77,20 @@ def test_time_views():
         "start_iso": "2026-12-05T07:00:00-08:00",
         "start_utc": "2026-12-05T15:00:00.000Z",
     }
+
+
+def test_time_views_ambiguous_shows_offset():
+    start = parse_at("2026-11-01 01:30", LA)
+    views = time_views(start, LA)
+    assert "PDT" in views["start_local"] and views["start_iso"].endswith("-07:00")
+
+
+def test_parse_rejects_date_only_and_seconds():
+    for bad in ("2026-12-05", "2026-12-05T07:00:30", "2026-W49-6T07:00"):
+        with pytest.raises(BadInput):
+            parse_at(bad, LA)
+
+
+def test_parse_accepts_zero_seconds_and_naive_t():
+    assert parse_at("2026-12-05T07:00:00", LA).utcoffset() == timedelta(hours=-8)
+    assert parse_at("2026-12-05T07:00", LA).utcoffset() == timedelta(hours=-8)

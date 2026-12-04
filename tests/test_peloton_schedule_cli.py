@@ -139,7 +139,7 @@ def test_add_dry_run_sends_no_mutation(capsys):
     client = FakeSchedule()
     code, out = run(["add", "--class", CLASS_ID, "--at", AT, "--dry-run"], client, capsys=capsys)
     assert code == 0
-    assert out["dry_run"] is True and out["item"]["planned"] == CLASS_ID
+    assert out["dry_run"] is True and out["item"]["class_id"] == CLASS_ID
     assert client.add_calls == []
 
 
@@ -213,8 +213,8 @@ def test_unexpected_exception_prints_json_exit_3(capsys):
     del bad[0]["scheduledStartTime"]
     code, out = run(["list"], FakeSchedule(bad), capsys=capsys)
     assert code == 3
-    assert out["ok"] is False and out["error"]["code"] == "API_ERROR"
-    assert out["error"]["message"].startswith("KeyError")
+    assert out["ok"] is False and out["error"]["code"] == "INTERNAL"
+    assert "KeyError" in out["error"]["message"]
 
 
 def test_stray_value_error_is_not_bad_input(capsys):
@@ -222,8 +222,8 @@ def test_stray_value_error_is_not_bad_input(capsys):
     bad[0]["scheduledStartTime"] = "not a time"
     code, out = run(["list"], FakeSchedule(bad), capsys=capsys)
     assert code == 3
-    assert out["error"]["code"] == "API_ERROR"
-    assert out["error"]["message"].startswith("ValueError")
+    assert out["error"]["code"] == "INTERNAL"
+    assert "ValueError" in out["error"]["message"]
 
 
 def test_move_verified_reports_live_id(capsys):
@@ -295,3 +295,139 @@ def test_move_and_remove_dry_run_send_nothing(capsys):
         code, out = run(cmd[:1] + ["--scheduled-id", "nope"] + cmd[1:] + ["--dry-run"], client, capsys=capsys)
         assert code == 3 and out["error"]["code"] == "CLASS_NOT_FOUND"
     assert client.move_calls == [] and client.remove_calls == []
+
+
+# ---- final-review fixes ----
+
+def _main_json(argv, capsys):
+    with mock.patch.object(ps, "make_clients", side_effect=AssertionError("network")):
+        code = ps.main(argv)
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["add", "--class", CLASS_ID],
+        ["bogus"],
+        ["list", "--days", "abc"],
+        ["list", "--nope"],
+        [],
+    ],
+)
+def test_argparse_errors_are_json_exit_64(argv, capsys):
+    code, out = _main_json(argv, capsys)
+    assert code == 64
+    assert out["ok"] is False and out["error"]["code"] == "BAD_INPUT"
+
+
+def test_help_still_exits_zero(capsys):
+    with pytest.raises(SystemExit) as e:
+        ps.main(["--help"])
+    assert e.value.code == 0
+
+
+def test_rest_401_is_auth_exit_2(capsys):
+    import urllib.error
+
+    err = PelotonAPIError("HTTP 401")
+    err.__cause__ = urllib.error.HTTPError("u", 401, "x", {}, None)
+
+    class Api:
+        def user_id(self):
+            raise err
+
+    with mock.patch.object(ps, "get_token", return_value="tok"), mock.patch.object(ps, "PelotonAPI", return_value=Api()):
+        code = ps.main(["list"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and out["error"]["code"] == "AUTH"
+    assert "--refresh-session" in out["error"]["message"]
+
+
+def test_rest_500_stays_api_error(capsys):
+    import urllib.error
+
+    err = PelotonAPIError("HTTP 500")
+    err.__cause__ = urllib.error.HTTPError("u", 500, "x", {}, None)
+
+    class Api:
+        def user_id(self):
+            raise err
+
+    with mock.patch.object(ps, "get_token", return_value="tok"), mock.patch.object(ps, "PelotonAPI", return_value=Api()):
+        code = ps.main(["list"])
+    assert code == 3
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "API_ERROR"
+
+
+def test_ride_details_403_is_auth_exit_2(capsys):
+    import urllib.error
+
+    err = PelotonAPIError("HTTP 403")
+    err.__cause__ = urllib.error.HTTPError("u", 403, "x", {}, None)
+    code, out = run(["add", "--class", CLASS_ID, "--at", AT], api=FakeApi(err), capsys=capsys)
+    assert code == 2 and out["error"]["code"] == "AUTH"
+
+
+@pytest.mark.parametrize("at", ["2026-12-06", "2026-12-06T15:07:30Z", "2026-W49-6T15:07", "2026-12-06 15:07:30"])
+def test_add_rejects_loose_times(at, capsys):
+    code, out = _main_json(["add", "--class", CLASS_ID, "--at", at], capsys)
+    assert code == 64 and out["error"]["code"] == "BAD_INPUT"
+
+
+def test_workout_url_message_points_to_resolver(capsys):
+    url = "https://members.onepeloton.com/profile/workouts/" + CLASS_ID
+    code, out = _main_json(["add", "--class", url, "--at", AT], capsys)
+    assert code == 64
+    assert "--workout-id" in out["error"]["message"] and "peloton-class-resolve.sh" in out["error"]["message"]
+    assert "Pass it with --workout-id instead" not in out["error"]["message"]
+
+
+def test_bad_timezone_on_list_is_64(capsys):
+    code, out = _main_json(["list", "--timezone", "Mars/Olympus"], capsys)
+    assert code == 64 and out["error"]["code"] == "BAD_INPUT"
+
+
+@pytest.mark.parametrize("days", ["0", "-3"])
+def test_days_must_be_positive(days, capsys):
+    code, out = _main_json(["list", "--days", days], capsys)
+    assert code == 64 and out["error"]["code"] == "BAD_INPUT"
+
+
+def test_remove_item_reports_not_scheduled(capsys):
+    code, out = run(["remove", "--scheduled-id", ITEM_ID], FakeSchedule(raw_items()), capsys=capsys)
+    assert code == 0 and out["item"]["is_scheduled"] is False
+
+
+def test_add_dry_run_uses_normal_keys(capsys):
+    code, out = run(["add", "--class", CLASS_ID, "--at", AT, "--dry-run"], capsys=capsys)
+    item = out["item"]
+    assert code == 0 and "planned" not in item
+    for k in ("class_id", "title", "instructor", "duration_min", "start_local", "start_iso", "start_utc"):
+        assert k in item
+    assert item["class_id"] == CLASS_ID
+
+
+def test_move_dry_run_uses_normal_keys(capsys):
+    code, out = run(["move", "--scheduled-id", ITEM_ID, "--at", NEW_AT, "--dry-run"], FakeSchedule(raw_items()), capsys=capsys)
+    item = out["item"]
+    assert code == 0 and "planned_start" not in item
+    assert item["scheduled_id"] == ITEM_ID and item["class_id"] == CLASS_ID
+    assert item["start_utc"] == "2026-12-07T16:00:00.000Z"
+    assert item["previous_start_utc"] == "2026-12-06T15:07:00.000Z"
+    assert "previous_start_local" in item
+
+
+def test_internal_error_code(capsys):
+    bad = raw_items()
+    del bad[0]["scheduledStartTime"]
+    code, out = run(["list"], FakeSchedule(bad), capsys=capsys)
+    assert code == 3 and out["error"]["code"] == "INTERNAL"
+    assert "list" in out["error"]["message"]
+
+
+def test_missing_credentials_message_names_env_vars(capsys):
+    with mock.patch.object(ps, "make_clients", side_effect=SystemExit(2)):
+        code = ps.main(["list"])
+    msg = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert code == 2 and "PELOTON_EMAIL" in msg and "PELOTON_PASSWORD" in msg
