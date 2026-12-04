@@ -130,6 +130,11 @@ class ScheduleClient:
             raise PelotonAPIError(f"Peloton gateway unreachable: {e.reason}") from e
         except ValueError as e:
             raise PelotonAPIError("Peloton gateway returned non-JSON") from e
+        except (TimeoutError, OSError) as e:
+            raise PelotonAPIError(
+                f"Peloton gateway request timed out or failed ({e}); "
+                "a write may or may not have landed, so check the schedule before retrying"
+            ) from e
         msg = _first_error(body)
         if msg:
             raise PelotonAPIError(f"Peloton gateway error: {msg}")

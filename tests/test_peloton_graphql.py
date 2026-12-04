@@ -175,3 +175,14 @@ def test_normalize_item_missing_instructor():
     assert pg.normalize_item(raw, "America/Los_Angeles")["instructor"] is None
     del raw["pelotonClass"]["instructor"]
     assert pg.normalize_item(raw, "America/Los_Angeles")["instructor"] is None
+
+
+def test_execute_read_timeout_raises_api_error():
+    class SlowResponse(FakeResponse):
+        def read(self):
+            raise TimeoutError("timed out")
+
+    with mock.patch("urllib.request.urlopen", return_value=SlowResponse({})):
+        with pytest.raises(PelotonAPIError, match="may or may not have landed") as e:
+            pg.ScheduleClient("t").execute("Op", "q", {})
+    assert not isinstance(e.value, pg.AuthError)
