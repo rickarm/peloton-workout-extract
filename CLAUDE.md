@@ -8,6 +8,7 @@ Extract structured metadata + Power Zone breakdowns from Peloton workout detail 
 - **Run CSV download**: `~/Dev/peloton-workout-extract/peloton-csv-download.sh [--headed] [--output-dir DIR] [--timeout SECONDS]`. Saves to `PELOTON_CSV_DIR` (default `~/.local/share/peloton-sync/csv`, mode 700), the same directory sync-peloton-airtable reads. Never `~/Downloads`/`~/Desktop`/`~/Documents`: macOS protects them per app and an agent without the permission hangs at the download click with no error. A stalled download exits 3 after the timeout (default 120s).
 - **Run workout-ID export**: `~/Dev/peloton-workout-extract/peloton-workout-ids.sh [--all|--limit N] [--since YYYY-MM-DD] [--format json|jsonl|csv] [--output-file PATH]`
 - **Run class resolve**: `~/Dev/peloton-workout-extract/peloton-class-resolve.sh [--class-id ID_OR_URL ...] [--workout-id ID_OR_URL ...] [--stdin] [--format json|jsonl|csv] [--timezone ZONE]`
+- **Run schedule**: `~/Dev/peloton-workout-extract/peloton-schedule.sh add --class ID_OR_URL --at "YYYY-MM-DD HH:MM" | list [--days N] | move --scheduled-id ID --at "YYYY-MM-DD HH:MM" | remove --scheduled-id ID` plus `[--timezone ZONE] [--dry-run] [--refresh-session] [--headed] [--format json|jsonl]`. `--dry-run` is on `add`, `move` and `remove` (not `list`); `--format jsonl` only changes `list`; `--days` is `list` only. Credentials come from the caller's environment like the other wrappers (run it under `op run --environment ...`); a fresh cached session needs none.
 - **Credentials**: `PELOTON_EMAIL` / `PELOTON_PASSWORD` from the process environment, injected by the caller (`op run --environment "$OP_ENVIRONMENT_ID" -- <wrapper>`). No local secrets file is read. Optional fallback: `PELOTON_OP_VAULT` (+ `PELOTON_OP_ITEM`, default `www.onepeloton.com`) makes `auth.py` `op read` the `username`/`password` fields. No 2FA.
 - **Session cache**: `~/.cache/peloton-skill/storage_state.json` (chmod 600; override dir with `PELOTON_CACHE_DIR`). Holds a live Peloton bearer token, so it is a secret
 - **Debug logs**: `~/.cache/peloton-skill/logs/`
@@ -22,6 +23,8 @@ Extract structured metadata + Power Zone breakdowns from Peloton workout detail 
 | `csv_dir.py` | Resolves `PELOTON_CSV_DIR`, refuses protected folders and git repos; mirrored in sync-peloton-airtable's `peloton-sync.sh` |
 | `peloton_workout_ids.py` | CLI entrypoint — workout IDs from the Peloton API, keyed by the CSV merge key |
 | `peloton_class_resolve.py` | CLI entrypoint — class metadata + planned power zones, by class ID or workout ID |
+| `peloton_schedule.py` | CLI entrypoint: add, list, move, remove classes on the Peloton schedule; input checks, duplicate guard, read-back |
+| `peloton_graphql.py` | GraphQL gateway client for scheduling: queries and mutations, item normalisation, time formatting |
 | `peloton_api.py` | Peloton REST client — token extraction, paging, timestamp formatting |
 | `pel_selectors.py` | Single dict of Playwright selectors (update here when Peloton changes UI) |
 | `auth.py` | 1Password credential fetch + Playwright session persistence |
@@ -29,6 +32,7 @@ Extract structured metadata + Power Zone breakdowns from Peloton workout detail 
 | `peloton-csv-download.sh` | Shell wrapper for CSV download (sources 1Password token, invokes uv) |
 | `peloton-workout-ids.sh` | Shell wrapper for workout-ID export (sources 1Password token, invokes uv) |
 | `peloton-class-resolve.sh` | Shell wrapper for class resolve (sources 1Password token, invokes uv) |
+| `peloton-schedule.sh` | Shell wrapper for the schedule CLI (invokes uv; credentials from the caller's environment) |
 
 ## Key behaviors
 
@@ -125,6 +129,26 @@ cases on a real account; schedule restored afterwards). Fixtures in
 - **Unknown or removed scheduled id:** move and remove return the error
   union with `code: "CLASS_NOT_FOUND"` (HTTP 200).
 - **Read-back:** writes were visible in the list immediately (next request).
+
+### Using `peloton-schedule.sh` (what an agent must know)
+
+Output is always one JSON object on stdout: `{"ok", "action", "dry_run", "item" | "items", "error": {"code","message"} | null}`. `list --format jsonl` prints one item per line instead. Progress text goes to stderr. Item keys: `scheduled_id`, `class_id`, `title`, `instructor`, `discipline`, `duration_min`, `start_local`, `start_iso`, `start_utc`, `is_scheduled`.
+
+| Exit | Error code | Meaning |
+|------|-----------|---------|
+| 0 | none | Done and read back from the schedule (or the dry run passed) |
+| 2 | `AUTH` | Credentials missing, login failed, or the gateway rejected the token (HTTP 401/403); retry with `--refresh-session` (add `--headed` if login needs a browser) |
+| 3 | `API_ERROR`, or Peloton's own code (e.g. `CLASS_NOT_FOUND`) | Peloton refused, or an HTTP/GraphQL error. A `move` or `remove` of an unknown scheduled id is exit 3, also under `--dry-run` |
+| 4 | `DUPLICATE` | `add` only: the class is already scheduled at that time; the existing item is in `item` |
+| 5 | `NOT_CONFIRMED` | Peloton accepted the change but the schedule did not show it after about 5 reads |
+| 64 | `BAD_INPUT` | Unreadable time, unknown timezone, nonexistent DST time, past time, outside the 14-day window, or a workout URL given to `--class` |
+
+- **Times are a wall clock in `--timezone`** (default `America/Los_Angeles`) when given as `YYYY-MM-DD HH:MM`. A full ISO-8601 timestamp with an offset or `Z` is used as given and `--timezone` only affects display. Nothing is rounded: any minute is allowed. A time that does not exist (spring-forward gap) is exit 64; an ambiguous fall-back time resolves to the first occurrence, and the offset shows in `start_local`/`start_iso`.
+- **The tool enforces the window, not the server.** Starts must be in the future and at most 14 days ahead, else exit 64 (the server accepts both a past time and day 15).
+- **Duplicates:** `add` refuses a class already on the schedule whose start is within the class's length of the requested start (exact same second when the length is unknown), with exit 4 and the existing item. Use `move` to change the time.
+- **After a timeout or exit 5, run `list` before retrying `add`.** The add may have landed; a retry then returns exit 4 with the existing item rather than a second copy, but check anyway.
+- **`move` returns a new `scheduled_id`.** The old id is dead afterwards; the item carries `previous_scheduled_id`. Use the new id for any later `move` or `remove`.
+- **`--dry-run` checks everything and sends no change:** input, window, duplicate check and (for `move`/`remove`) that the scheduled id exists. `add --dry-run` returns the class title, instructor, duration and the start in all three time forms under `item`.
 
 ## Gotchas
 
