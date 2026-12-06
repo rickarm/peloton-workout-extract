@@ -240,7 +240,7 @@ credentials or login (set `PELOTON_EMAIL` and `PELOTON_PASSWORD` in the caller's
 environment, or retry with `--refresh-session` for an expired session), 3 Peloton
 refused or API error (run `list` before retrying a write), 4 the class is already scheduled at that time (`add`; the existing
 item is returned), 5 Peloton accepted the change but the schedule does not show
-it yet (run `list` before retrying), 64 bad input (bad flags included). On an error, `ok` is false
+it yet, or a `remove` named an id that was not in the listed window so it could not be confirmed (run `list` before retrying), 64 bad input (bad flags included). On an error, `ok` is false
 and `error` holds `code` and `message`.
 
 ## Output
