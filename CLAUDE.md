@@ -37,7 +37,7 @@ Extract structured metadata + Power Zone breakdowns from Peloton workout detail 
 ## Key behaviors
 
 - Peloton uses `data-test-id` (hyphenated), not `data-testid`
-- Class plan is an accordion — only one segment expands at a time. Extract subsegments immediately after expanding each segment.
+- The workout extract scrapes only the workout page. Its class timestamp and class plan (`class_plan_zones`, `class_plan_breakdown`) come from the API via `PelotonAPI.resolve_class()`; the class-modal accordion scrape was removed in #12. A class with no zone plan on Peloton (most 2017 to 2021 classes) comes back `minimal` with no `class_plan_zones`; there is nothing to scrape for those either, since the page draws its plan from the same data.
 - `notes` field is empty — class description isn't in the workout page DOM (would need Peloton API)
 - Renamed `selectors.py` → `pel_selectors.py` to avoid shadowing Python's stdlib `selectors` module
 
@@ -154,6 +154,5 @@ Output is always one JSON object on stdout, including for bad flags, a missing `
 
 - Cookie banner appears on first visit even with saved session — script dismisses it automatically
 - The wrappers do NOT load credentials. Run them under `op run --environment ...` (or with the env vars exported); otherwise a login-requiring run exits 2 naming the missing variable. Runs with a fresh cached session need no credentials at all
-- `class_timestamp` must be formatted as `YYYY-MM-DD HH:mm (ZZ)` (e.g. `2026-04-17 07:00 (-07)`) to match the Peloton-Rides Airtable table. `format_class_timestamp()` handles this.
-- Peloton timestamps without timezone (e.g. `Mon 11/24/25 @ 6:30 AM`) default to ET (EST/EDT by month). `AM`/`PM` must be excluded from timezone regex matching.
+- `class_timestamp` is `YYYY-MM-DD HH:mm (ZZ)` in Pacific (e.g. `2026-04-17 07:00 (-07)`), from `peloton_api.format_class_air_time()` on `scheduled_start_time`. The old scraped-string parser (`format_class_timestamp()`, which guessed ET when the page gave no zone and so minted duplicate rows) is gone.
 - Airtable sync workflow is defined in the skill file (`~/.claude/skills/peloton-extract/SKILL.md`), not here — that's the source of truth for field mappings, duplicate checks, and instructor lookup.

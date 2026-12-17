@@ -266,14 +266,7 @@ and `error` holds `code` and `message`.
         "unassigned": "2:54"
       },
       "class_plan_breakdown": [
-        {
-          "segment": "Warm Up",
-          "duration": "12 min",
-          "movements": [
-            { "name": "Zone 1", "duration": "5:02" },
-            { "name": "Spin Ups", "duration": "2:54" }
-          ]
-        }
+        { "zone": 1, "start_sec": 60, "end_sec": 545, "duration_sec": 486 }
       ],
       "extraction_status": "ok"
     }
@@ -292,7 +285,7 @@ and `error` holds `code` and `message`.
 
 | File | Purpose |
 |------|---------|
-| `peloton_extract.py` | CLI entrypoint — workout page scraping |
+| `peloton_extract.py` | CLI entrypoint — workout page scraping; class timestamp and plan from the API |
 | `peloton_csv_download.py` | CLI entrypoint — workout CSV export |
 | `csv_dir.py` | Where the CSV goes (`PELOTON_CSV_DIR`), shared rules with sync-peloton-airtable |
 | `peloton_workout_ids.py` | CLI entrypoint — workout IDs from the Peloton API |
@@ -307,5 +300,6 @@ and `error` holds `code` and `message`.
 ## Notes
 
 - Non-cycling workouts produce a minimal record (no class plan).
+- The class timestamp and plan come from the Peloton API (`resolve_class()`), not the class modal; that scrape was removed in #12. A class with no zone plan on Peloton comes back `minimal`.
+- `class_plan_breakdown` is the API's ordered zone segments (`zone`, `start_sec`, `end_sec`, `duration_sec`; offsets inclusive), not scraped movement names.
 - The `notes` field is empty — class descriptions aren't exposed in the workout page DOM.
-- Peloton's class plan is an accordion (one segment open at a time), so the script expands and extracts each segment sequentially.
