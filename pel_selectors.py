@@ -13,21 +13,6 @@ SELECTORS = {
     "view_class_button": '[data-test-id="viewClassButton"]',
     "delete_workout": '[data-test-id="deleteWorkout"]',
 
-    # Class details modal
-    "class_details_modal": '[data-test-id="classDetailsModal"]',
-    "modal_title": '[data-test-id="modalTitle"]',
-    "modal_close": '[data-test-id="closeModalButton"]',
-    "view_details_button": 'button:has-text("View Details")',
-
-    # Class plan segments
-    "segment_container": '[data-test-id="segmentContainer"]',
-    "segment_name": '[data-test-id="segmentName"]',
-    "segment_duration": '[data-test-id="segmentDuration"]',
-
-    # Class plan subsegments (movements)
-    "subsegment_name": '[data-test-id="subsegmentName"]',
-    "subsegment_duration": '[data-test-id="subsegmentDuration"]',
-
     # Auth / login
     "login_email": 'input[name="usernameOrEmail"]',
     "login_password": 'input[name="password"]',

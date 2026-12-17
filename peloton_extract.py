@@ -27,8 +27,14 @@ from auth import (
     is_logged_in,
     save_storage_state,
 )
+from peloton_api import (
+    DEFAULT_CLASS_TZ,
+    PelotonAPI,
+    read_cached_token,
+    token_is_fresh,
+)
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 URL_PATTERN = re.compile(
     r"https://members\.onepeloton\.com/profile/workouts/([a-f0-9]{32})"
 )
@@ -62,78 +68,8 @@ def parse_workout_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
-def mm_ss_to_seconds(mm_ss: str) -> int:
-    parts = mm_ss.split(":")
-    return int(parts[0]) * 60 + int(parts[1])
-
-
 def seconds_to_mm_ss(seconds: int) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}"
-
-
-def parse_segment_duration_text(text: str) -> int:
-    """Parse '12 min' or '1 min' to seconds."""
-    m = re.match(r"(\d+)\s*min", text.strip())
-    return int(m.group(1)) * 60 if m else 0
-
-
-# Timezone abbreviation → UTC offset hours
-_TZ_OFFSETS = {
-    "EST": -5, "EDT": -4,
-    "CST": -6, "CDT": -5,
-    "MST": -7, "MDT": -6,
-    "PST": -8, "PDT": -7,
-    "ET": -5, "CT": -6, "MT": -7, "PT": -8,
-}
-
-
-def format_class_timestamp(raw: str) -> str:
-    """Convert Peloton class timestamp to 'YYYY-MM-DD HH:mm (ZZ)' format.
-
-    Input examples:
-        "Thursday, April 17, 2026 @ 7:00 AM PDT"
-        "Fri 4/2/26 @ 3:30 AM"
-    Output: "2026-04-17 07:00 (-07)"
-    """
-    if not raw:
-        return raw
-
-    # Strip day-of-week prefix (e.g. "Thursday, " or "Thu ")
-    text = re.sub(r"^[A-Za-z]+,?\s*", "", raw.strip())
-
-    # Extract timezone abbreviation from the end (but not AM/PM)
-    tz_match = re.search(r"\b([A-Z]{2,4})$", text)
-    tz_abbr = tz_match.group(1) if tz_match else ""
-    if tz_abbr in ("AM", "PM"):
-        tz_abbr = ""
-    if tz_abbr:
-        text = text[:tz_match.start()].strip()
-
-    # Try parsing common Peloton formats
-    for fmt in (
-        "%B %d, %Y @ %I:%M %p",   # "April 17, 2026 @ 7:00 AM"
-        "%b %d, %Y @ %I:%M %p",   # "Apr 17, 2026 @ 7:00 AM"
-        "%m/%d/%y @ %I:%M %p",    # "4/2/26 @ 3:30 AM"
-        "%m/%d/%Y @ %I:%M %p",    # "4/2/2026 @ 3:30 AM"
-    ):
-        try:
-            dt = datetime.strptime(text, fmt)
-            offset = _TZ_OFFSETS.get(tz_abbr)
-            if offset is not None:
-                offset_str = f"{offset:+03d}"
-            elif tz_abbr:
-                offset_str = tz_abbr
-            else:
-                # No timezone — guess ET based on month (EST Nov-Mar, EDT Mar-Nov)
-                is_dst = 3 <= dt.month <= 10
-                offset_str = "-04" if is_dst else "-05"
-            return f"{dt:%Y-%m-%d %H:%M} ({offset_str})"
-        except ValueError:
-            continue
-
-    # Fallback: return raw value unchanged
-    log.warning(f"Could not parse class timestamp: {raw!r}")
-    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -217,14 +153,6 @@ def extract_workout_metadata(page: Page, workout_id: str) -> dict:
         else:
             result["instructor"] = ""
 
-        # Class timestamp — span starting with "From "
-        spans = class_info.locator("span")
-        for i in range(spans.count()):
-            text = spans.nth(i).text_content().strip().replace("\xa0", " ")
-            if text.startswith("From "):
-                result["class_timestamp"] = format_class_timestamp(text[5:])
-                break
-
         # Discipline label (second occurrence, e.g. "CYCLING")
         # Instructor · CYCLING pattern
         inner_spans = class_info.locator("div span")
@@ -261,125 +189,55 @@ def extract_workout_metadata(page: Page, workout_id: str) -> dict:
     return result
 
 
-def extract_class_plan(page: Page, metadata: dict) -> dict:
-    """Navigate to class details modal, expand all segments, extract the plan."""
-    warnings = list(metadata.get("extraction_warnings", []))
+def class_plan_from_api(record: dict) -> tuple[dict, list[dict]]:
+    """Shape `PelotonAPI.resolve_class()` output like the old scraped plan.
 
-    # Click View Class to open the modal
-    vc = page.locator(SELECTORS["view_class_button"])
-    if vc.count() == 0:
-        warnings.append("View Class button not found")
-        metadata["extraction_warnings"] = warnings
+    `class_plan_zones` keeps its `zone_1`..`zone_7` + `unassigned` keys and
+    "m:ss" values so downstream readers (the peloton-extract skill's Airtable
+    mapping) keep working. `unassigned` is the class time outside any zone
+    (warm-up, cool-down, transitions). `class_plan_breakdown` is now the API's
+    ordered zone segments rather than scraped movement names.
+    """
+    zones = {int(k): v for k, v in (record.get("zones") or {}).items()}
+    plan = {f"zone_{z}": seconds_to_mm_ss(zones.get(z, 0)) for z in range(1, 8)}
+    duration = record.get("duration_sec") or 0
+    plan["unassigned"] = seconds_to_mm_ss(max(duration - sum(zones.values()), 0))
+    return plan, list(record.get("segments") or [])
+
+
+def enrich_from_api(metadata: dict) -> dict:
+    """Fill class timestamp and plan from the Peloton API, not the class modal.
+
+    The modal scrape this replaces was slow, broke on DOM changes, and guessed
+    ET for timestamps with no zone, which minted duplicate Peloton-Rides rows
+    (rickarm/sync-peloton-airtable#21). The API keys on `scheduled_start_time`.
+    """
+    warnings = metadata["extraction_warnings"]
+    class_id = metadata.get("class_id")
+    if not class_id:
+        warnings.append("No class id on the workout page; class plan not looked up")
         metadata["extraction_status"] = "partial"
         return metadata
 
-    log.info("Clicking View Class...")
-    vc.click()
-    time.sleep(2)
+    token, expires_at = read_cached_token(STORAGE_STATE_PATH)
+    if not token or not token_is_fresh(expires_at):
+        warnings.append("No fresh Peloton API token in the saved session; class plan not looked up")
+        metadata["extraction_status"] = "partial"
+        return metadata
 
-    # Wait for modal
-    modal = page.locator(SELECTORS["class_details_modal"])
     try:
-        modal.wait_for(timeout=10000)
-    except Exception:
-        warnings.append("Class details modal did not appear")
-        metadata["extraction_warnings"] = warnings
+        record = PelotonAPI(token).resolve_class(class_id, tz_name=DEFAULT_CLASS_TZ)
+    except Exception as e:  # network, 404 for a deleted class, etc.
+        warnings.append(f"Class lookup failed: {e}")
         metadata["extraction_status"] = "partial"
         return metadata
 
-    # Click View Details
-    vd = page.locator(SELECTORS["view_details_button"])
-    if vd.count() == 0:
-        warnings.append("View Details button not found — no class plan available")
-        metadata["extraction_warnings"] = warnings
+    metadata["class_timestamp"] = record.get("class_timestamp") or metadata.get("class_timestamp", "")
+    if not record.get("zones"):
+        warnings.append("Peloton has no zone plan for this class")
         metadata["extraction_status"] = "minimal"
         return metadata
-
-    log.info("Clicking View Details...")
-    vd.click()
-    time.sleep(2)
-
-    # Extract segments one at a time — Peloton uses an accordion, so only one
-    # segment can be expanded at a time. Expand each, extract, then move on.
-    segments = page.locator(SELECTORS["segment_container"])
-    seg_count = segments.count()
-    log.info(f"Found {seg_count} segments")
-
-    class_plan_breakdown = []
-    zone_totals = {}  # zone_name -> total_seconds
-
-    for i in range(seg_count):
-        seg_btn = segments.nth(i)
-
-        # Get segment name and duration from the button (visible even when collapsed)
-        seg_name_el = seg_btn.locator(SELECTORS["segment_name"])
-        seg_dur_el = seg_btn.locator(SELECTORS["segment_duration"])
-        seg_name = seg_name_el.text_content().strip() if seg_name_el.count() > 0 else f"Segment {i}"
-        seg_dur_text = seg_dur_el.text_content().strip() if seg_dur_el.count() > 0 else "0 min"
-
-        # Ensure this segment is expanded
-        if seg_btn.get_attribute("aria-expanded") == "false":
-            log.info(f"Expanding: {seg_name}")
-            seg_btn.click()
-            time.sleep(1.5)
-
-        # Subsegments are in a sibling div of the button, scoped to the parent li
-        parent_li = seg_btn.locator("xpath=ancestor::li[1]")
-        sub_names = parent_li.locator(SELECTORS["subsegment_name"])
-        sub_durs = parent_li.locator(SELECTORS["subsegment_duration"])
-
-        movements = []
-        sub_count = sub_names.count()
-        log.info(f"  {seg_name} ({seg_dur_text}): {sub_count} movements")
-
-        for j in range(sub_count):
-            name = sub_names.nth(j).text_content().strip()
-            dur = sub_durs.nth(j).text_content().strip()
-            movement = {"name": name, "duration": dur}
-
-            zone_match = re.match(r"Zone (\d)", name)
-            if zone_match:
-                zone_key = f"zone_{zone_match.group(1)}"
-                zone_totals[zone_key] = zone_totals.get(zone_key, 0) + mm_ss_to_seconds(dur)
-            else:
-                movement["note"] = "Transition movement -- no zone assigned"
-                zone_totals["unassigned"] = zone_totals.get("unassigned", 0) + mm_ss_to_seconds(dur)
-
-            movements.append(movement)
-
-        class_plan_breakdown.append({
-            "segment": seg_name,
-            "duration": seg_dur_text,
-            "movements": movements,
-        })
-
-    # Build class_plan_zones with all 7 zones
-    class_plan_zones = {}
-    for z in range(1, 8):
-        key = f"zone_{z}"
-        class_plan_zones[key] = seconds_to_mm_ss(zone_totals.get(key, 0))
-    class_plan_zones["unassigned"] = seconds_to_mm_ss(zone_totals.get("unassigned", 0))
-
-    metadata["class_plan_zones"] = class_plan_zones
-    metadata["class_plan_breakdown"] = class_plan_breakdown
-
-    # Validate: zone totals should reconcile with duration
-    total_zone_secs = sum(zone_totals.values())
-    expected_secs = metadata.get("total_duration_seconds", 0)
-    if expected_secs > 0 and abs(total_zone_secs - expected_secs) > 5:
-        warnings.append(
-            f"Zone totals ({seconds_to_mm_ss(total_zone_secs)}) don't reconcile "
-            f"with duration ({seconds_to_mm_ss(expected_secs)}), "
-            f"diff={abs(total_zone_secs - expected_secs)}s"
-        )
-
-    # Close the modal
-    close_btn = page.locator(SELECTORS["modal_close"])
-    if close_btn.count() > 0:
-        close_btn.click()
-        time.sleep(0.5)
-
-    metadata["extraction_warnings"] = warnings
+    metadata["class_plan_zones"], metadata["class_plan_breakdown"] = class_plan_from_api(record)
     return metadata
 
 
@@ -441,9 +299,9 @@ def extract_single_workout(
     if metadata["extraction_status"] == "failed":
         return metadata
 
-    # Extract class plan for cycling/tread rides (any ride may have zone segments)
+    # Class plan for cycling/tread rides comes from the API (any ride may have zones)
     if metadata.get("discipline") in ("cycling", "tread"):
-        metadata = extract_class_plan(page, metadata)
+        metadata = enrich_from_api(metadata)
     else:
         metadata["extraction_status"] = "minimal"
         metadata["extraction_warnings"].append(
